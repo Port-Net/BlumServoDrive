@@ -18,9 +18,67 @@ BlumServoDrive::BlumServoDrive(RF24* radio, uint32_t id) {
   _id = id;
   _devID = 0x94;
   _event_callback = nullptr;
+  _currentPeerID = 0;
+  _requested_open = false;
+  _retries = 0;
+  _sequence = 1;
+  _state = BLUM_ACTIVE;
+  _last_state_transition = 0;
+  _loophandle = nullptr;
+  // created here, not in begin(): the sketch may call getters even if begin() is never called
+  _mutex = xSemaphoreCreateRecursiveMutex();
+}
+
+void BlumServoDrive::lock() {
+  xSemaphoreTakeRecursive(_mutex, portMAX_DELAY);
+}
+
+void BlumServoDrive::unlock() {
+  xSemaphoreGiveRecursive(_mutex);
+}
+
+// call with the mutex held
+void BlumServoDrive::queueEvent(event_t event, uint32_t peerID) {
+  _pending_events.push_back(std::make_pair(event, peerID));
+}
+
+// call without holding the mutex
+void BlumServoDrive::dispatchEvents() {
+  while(true) {
+    lock();
+    if(_pending_events.empty()) {
+      unlock();
+      return;
+    }
+    std::pair<event_t, uint32_t> ev = _pending_events.front();
+    _pending_events.erase(_pending_events.begin());
+    int idx = findPeerIdx(ev.second);
+    unlock();
+    if(ev.first == UNLINK) {
+      if(idx < 0) {
+        continue; // already removed
+      }
+      // the callback may still read the peer by index, so it is erased afterwards
+      if(_event_callback) {
+        _event_callback(UNLINK, idx);
+      }
+      lock();
+      auto it = std::find_if(_peers.begin(), _peers.end(), [&ev] (const Peer* p) { return p->getID() == ev.second; });
+      if(it != _peers.end()) {
+        Peer* p = *it;
+        _peers.erase(it);
+        delete p;
+        storeConfig();
+      }
+      unlock();
+    } else if(_event_callback) {
+      _event_callback(ev.first, idx);
+    }
+  }
 }
 
 bool BlumServoDrive::begin(uint8_t level) {
+  lock();
   _radio->setPALevel(level);  // RF24_PA_MAX is default.
   _radio->setDataRate(RF24_1MBPS);
   _radio->enableDynamicPayloads();
@@ -39,7 +97,9 @@ bool BlumServoDrive::begin(uint8_t level) {
   _sequence = 1;
   _state = BLUM_ACTIVE;
   _last_state_transition = millis();
-  xTaskCreatePinnedToCore(this->radioLoopTask, "BlumLoop", 4000, (void*)this, 5, &_loophandle, ARDUINO_RUNNING_CORE);
+  unlock();
+  // event callbacks run in this task (e.g. Homie publishConfig), so leave some stack headroom
+  xTaskCreatePinnedToCore(this->radioLoopTask, "BlumLoop", 6144, (void*)this, 5, &_loophandle, ARDUINO_RUNNING_CORE);
 
   return true;
 }
@@ -131,6 +191,7 @@ bool BlumServoDrive::preparePayload(PayloadTypes type, Payload* payload, uint32_
 }
 
 bool BlumServoDrive::sendPacket(Payload &sendPayload, Payload &ackPayload, uint64_t address) {
+  ackPayload.len = 0;
   printPayload(sendPayload);
   Serialprintf(F("send : %10llX(%d)\r\n"), address, millis());
   _radio->stopListening();
@@ -180,16 +241,18 @@ void BlumServoDrive::setAutoAckPayload(PayloadTypes type, uint32_t peerID, uint8
 
 bool BlumServoDrive::loadConfig() {
   Preferences prefs;
+  lock();
   if(prefs.begin("config")) {
     size_t len = prefs.getBytesLength("PeerIDs");
     size_t states_len = prefs.getBytesLength("PeerStates");
-    uint8_t peer_states[len];
+    std::vector<uint8_t> peer_states(states_len);
     if(states_len > 0) {
-      prefs.getBytes("PeerStates", peer_states, len);
+      prefs.getBytes("PeerStates", peer_states.data(), states_len);
     }
     if(len > 0) {
-      uint32_t peer_ids[len/4];
-      prefs.getBytes("PeerIDs", peer_ids, len);
+      // buffer rounded up: getBytes needs room for all len bytes, even if len is no multiple of 4
+      std::vector<uint32_t> peer_ids((len + 3) / 4);
+      prefs.getBytes("PeerIDs", peer_ids.data(), len);
       for(int i = 0; i < len/4; ++i) {
         Peer* peer = new Peer(peer_ids[i]);
         char n[16];
@@ -206,100 +269,122 @@ bool BlumServoDrive::loadConfig() {
     }
     prefs.end();
   } else {
+    unlock();
     return false;
   }
+  unlock();
   return true;
 }
 
 bool BlumServoDrive::storeConfig() {
   Preferences prefs;
-  int len = _peers.size();
+  lock();
+  size_t len = _peers.size();
   if(!prefs.begin("config")) {
+    unlock();
     return false;
-  }  
+  }
   prefs.clear();
-  uint32_t peer_ids[len];
-  uint8_t peer_states[len];
-  for(int i = 0; i < _peers.size(); ++i) {
+  std::vector<uint32_t> peer_ids(len);
+  std::vector<uint8_t> peer_states(len);
+  for(int i = 0; i < len; ++i) {
     peer_ids[i] = _peers.at(i)->getID();
     peer_states[i] = _peers.at(i)->getState();
   }
-  if(prefs.putBytes("PeerIDs", peer_ids, len*4) != len*4) {
-    prefs.clear();
-    prefs.end();
-    return false;
+  bool ok = true;
+  if(len) { // putBytes() returns 0 for length 0
+    ok = (prefs.putBytes("PeerIDs", peer_ids.data(), len*4) == len*4) &&
+         (prefs.putBytes("PeerStates", peer_states.data(), len) == len);
   }
-  if(prefs.putBytes("PeerStates", peer_states, len) != len) {
-    prefs.clear();
-    prefs.end();
-    return false;
-  }
-  for(int i = 0; i < len; ++i) {
+  for(int i = 0; ok && (i < len); ++i) {
     char n[16];
-    sprintf(n, "name_%04X", peer_ids[i]);
+    snprintf(n, sizeof(n), "name_%04X", peer_ids[i]);
     String name = _peers.at(i)->getName();
     if(!name.isEmpty()) {
-      if(!prefs.putString(n, name)) {
-        prefs.clear();
-        prefs.end();
-        return false;
-      }
+      ok = prefs.putString(n, name);
     }
   }
+  if(!ok) {
+    prefs.clear();
+  }
   prefs.end();
-  return true;
+  unlock();
+  return ok;
 }
 
 int BlumServoDrive::getPeerCount(){
-  return _peers.size();
+  lock();
+  int count = _peers.size();
+  unlock();
+  return count;
 }
 
 uint32_t BlumServoDrive::getPeerID(uint idx) {
-  if(idx > _peers.size()) {
-    return 0;
+  uint32_t id = 0;
+  lock();
+  if(idx < _peers.size()) {
+    id = _peers.at(idx)->getID();
   }
-  return _peers.at(idx)->getID();
+  unlock();
+  return id;
 }
 
 void BlumServoDrive::setPeerName(uint idx, String name) {
-  if(idx >= _peers.size()) {
-    return;
+  lock();
+  if(idx < _peers.size()) {
+    _peers.at(idx)->setName(name);
   }
-  _peers.at(idx)->setName(name);
+  unlock();
 }
 
 String BlumServoDrive::getPeerName(uint idx) {
-  if(idx >= _peers.size()) {
-    return String("out of range");
+  String name("out of range");
+  lock();
+  if(idx < _peers.size()) {
+    name = _peers.at(idx)->getName();
   }
-  return _peers.at(idx)->getName();
+  unlock();
+  return name;
 }
 
 bool BlumServoDrive::removePeerIdx(uint idx) {
+  lock();
   if(idx >= _peers.size()) {
+    unlock();
     return false;
   }
+  uint32_t peerID = _peers.at(idx)->getID();
   Payload ackPayload;
-  Serialprintf(F("send reset to %06X.2"),  _peers.at(idx)->getID());
-  sendPacket(BLUM_C4_RESET, ackPayload, _peers.at(idx)->getID(), 2);
-  removePeer(_peers.at(idx)->getID());
+  Serialprintf(F("send reset to %06X.2"), peerID);
+  sendPacket(BLUM_C4_RESET, ackPayload, peerID, 2);
+  removePeer(peerID);
+  unlock();
+  dispatchEvents();
   return true;
 }
 
 bool BlumServoDrive::sendSyncIdentify(uint idx) {
+  lock();
   if(idx >= _peers.size()) {
+    unlock();
     return false;
   }
+  uint32_t peerID = _peers.at(idx)->getID();
   Payload ackPayload;
-  Serialprintf(F("send sync identify to %06X.2"),  _peers.at(idx)->getID());
-  return sendPacket(BLUM_C4_SYNC_BUTTON, ackPayload, _peers.at(idx)->getID(), 2);
+  Serialprintf(F("send sync identify to %06X.2"), peerID);
+  bool success = sendPacket(BLUM_C4_SYNC_BUTTON, ackPayload, peerID, 2);
+  unlock();
+  return success;
 }
 
 uint8_t BlumServoDrive::getPeerState(uint idx) {
-  if(idx >= _peers.size()) {
-    return 0;
+  uint8_t state = 0;
+  lock();
+  if(idx < _peers.size()) {
+    state = _peers.at(idx)->getState();
   }
-  return _peers.at(idx)->getState();
+  unlock();
+  return state;
 }
 
 bool BlumServoDrive::sendMovePos() {
@@ -311,14 +396,19 @@ bool BlumServoDrive::sendMovePos() {
   }
   bool success = sendPacket(sendPayload, ackPayload, addressFromID(_currentPeerID, 2));
   if(success) {
-    findPeer(_currentPeerID)->setState(sendPayload.data[12]);
+    Peer* peer = findPeer(_currentPeerID);
+    if(peer) { // may have been removed meanwhile
+      peer->setState(sendPayload.data[12]);
+    }
   }
   return success;
 }
 
 
 bool BlumServoDrive::sendMove(uint idx, bool open) {
+  lock();
   if(idx >= _peers.size()) {
+    unlock();
     return false;
   }
   _currentPeerID = _peers.at(idx)->getID();
@@ -326,23 +416,29 @@ bool BlumServoDrive::sendMove(uint idx, bool open) {
   _retries = 5;
   _state = BLUM_MOVE;
   _last_state_transition = millis();
+  unlock();
   return true;
 }
 
 bool BlumServoDrive::toggleState(uint idx) {
+  lock();
   if(idx >= _peers.size()) {
+    unlock();
     return false;
   }
+  bool result = true;
   uint8_t state = _peers.at(idx)->getState();
   if(state == 0x01) {
-    return sendMove(idx, true);
+    result = sendMove(idx, true);
   } else if(state == 0x10) {
-    return sendMove(idx, false);
+    result = sendMove(idx, false);
   }
-  return true;
+  unlock();
+  return result;
 }
 
 bool BlumServoDrive::startSync() {
+  lock();
   _radio->stopListening();
   _radio->flush_rx();
   _radio->flush_tx();
@@ -352,6 +448,7 @@ bool BlumServoDrive::startSync() {
   _retries = 5;
   setAutoAckPayload(BLUM_C10_DISCOVER_ACK, 0, 0);
   _last_state_transition = millis();
+  unlock();
   return true;
 }
 
@@ -403,13 +500,17 @@ void BlumServoDrive::handleSynAck(Payload &recPayload) {
 }
 
 int BlumServoDrive::findPeerIdx(uint32_t peerID) {
+  int idx = -1;
+  lock();
   auto p = std::find_if(_peers.begin(), _peers.end(), [&peerID] (const Peer* p) { return p->getID() == peerID; });
-  if(p == _peers.end()) {
-    return -1;
+  if(p != _peers.end()) {
+    idx = std::distance(_peers.begin(), p);
   }
-  return std::distance(_peers.begin(), p);
+  unlock();
+  return idx;
 }
 
+// call with the mutex held; the pointer is only valid while it is held
 Peer* BlumServoDrive::findPeer(uint32_t peerID) {
   int idx = findPeerIdx(peerID);
   if(idx < 0) {
@@ -427,19 +528,14 @@ void BlumServoDrive::addPeer(uint32_t peerID) {
     Peer* p = new Peer(peerID);
     _peers.push_back(p);
     storeConfig();
-    if(_event_callback) {
-      _event_callback(NEWPEER, findPeerIdx(peerID));
-    }
+    queueEvent(NEWPEER, peerID);
   }
 }
 
+// the peer is erased (and freed) in dispatchEvents() after the UNLINK callback
 void BlumServoDrive::removePeer(uint32_t peerID) {
   if(findPeer(peerID)) {
-    if(_event_callback) {
-      _event_callback(UNLINK, findPeerIdx(peerID));
-    }
-    std::erase_if(_peers, [&peerID] (const Peer* p) { return p->getID() == peerID; });
-    storeConfig();
+    queueEvent(UNLINK, peerID);
   } else {
     Serialprintln(F("Peer not found"));
   }
@@ -456,6 +552,10 @@ void BlumServoDrive::radioLoop() {
     _radio->read(recPayload.data, recPayload.len);    // fetch payload from FIFO
     Serialprintf(F("received on .%d (%lu) "), pipe, millis());
     printPayload(recPayload);
+    if(recPayload.len < 6) { // all handlers read peer ID (bytes 0-2) and command (byte 5)
+      Serialprintln(F("packet too short, ignored"));
+      got_packet = false;
+    }
   }
   Payload ack_payload;
   static uint32_t last_send = 0;
@@ -501,7 +601,7 @@ void BlumServoDrive::radioLoop() {
       }
       //break;
     case BLUM_SYNC_WAIT_DISCOVER:
-      if(got_packet && (_pipe == 0)) {
+      if(got_packet && (pipe == 0)) {
         handleDiscover(recPayload);
         got_packet = false;
         _state = BLUM_SYNC_SEND_ACK;
@@ -516,9 +616,7 @@ void BlumServoDrive::radioLoop() {
         Serialprint("got SYN Ack: ");
         printPayload(recPayload);
         handleSynAck(recPayload);
-        if(_event_callback) {
-          _event_callback(SYNC_END, findPeerIdx(_currentPeerID));
-        }
+        queueEvent(SYNC_END, _currentPeerID);
         got_packet = false;
         _state = BLUM_ACTIVE;
         _last_state_transition = ti;
@@ -531,16 +629,12 @@ void BlumServoDrive::radioLoop() {
           _retries--;
           if(sendSynAck()) {
             Serialprintln("sync ack ok");
-            if(_event_callback) {
-              _event_callback(SYNC_END, findPeerIdx(_currentPeerID));
-            }
+            queueEvent(SYNC_END, _currentPeerID);
             _state = BLUM_ACTIVE;
           }
         } else {
           Serialprintln("sync ack retries exceeded");
-            if(_event_callback) {
-              _event_callback(SYNC_END, -1);
-            }
+            queueEvent(SYNC_END, 0); // no peer
           _state = BLUM_ACTIVE;
         }
       }
@@ -553,9 +647,7 @@ void BlumServoDrive::radioLoop() {
           if(sendMovePos()) {
             Serialprintln("move pos ack ok");
             _state = BLUM_ACTIVE;
-            if(_event_callback) {
-              _event_callback(_requested_open ? OPEN : CLOSE, findPeerIdx(_currentPeerID));
-            }
+            queueEvent(_requested_open ? OPEN : CLOSE, _currentPeerID);
           }
         } else {
           Serialprintln("move retries exceeded");
@@ -582,7 +674,7 @@ void BlumServoDrive::radioLoop() {
       break;
     case BLUM_ACTIVE:
       if(got_packet) {
-        if((recPayload.len = 13) && (recPayload.data[5] == 0xA5)) {
+        if(recPayload.data[5] == 0xA5) {
           Serialprintln("got A5 ack");
           got_packet = false;
           break;
@@ -595,23 +687,22 @@ void BlumServoDrive::radioLoop() {
         if (success && (recPayload.data[5] == 0x25)) { // Sync Move Wakeup 
           Serialprintln(F("Sync Move wake received. "));
           got_packet = false;
-        } else if (recPayload.data[5] == 0x26) {
+        } else if ((recPayload.data[5] == 0x26) && (recPayload.len >= 13)) { // state is in byte 12
           Serialprint(F("Sync Move requested from: "));
           Serialprintln(peerID, HEX);
           Serialprint(F(" to: "));
           Serialprintln(recPayload.data[12], HEX);
-          findPeer(peerID)->setState(recPayload.data[12]);
-          if(_event_callback) {
-            _event_callback(recPayload.data[12] == 01 ? OPEN : CLOSE, findPeerIdx(peerID));
+          Peer* peer = findPeer(peerID);
+          if(peer) {
+            peer->setState(recPayload.data[12]);
           }
+          queueEvent(recPayload.data[12] == 01 ? OPEN : CLOSE, peerID);
           got_packet = false;
         } else if (recPayload.data[5] == 0x27) {
           Serialprint(F("Sync Status requested from."));
           Serialprintln(peerID, HEX);
           addPeer(peerID);
-          if(_event_callback) {
-            _event_callback(SYNC_IDENTIFY, findPeerIdx(peerID));
-          }
+          queueEvent(SYNC_IDENTIFY, peerID);
           got_packet = false;
         } else if (recPayload.data[5] == 0x42) {
           Serialprint("erasing peer");
@@ -642,9 +733,7 @@ void BlumServoDrive::radioLoop() {
     _radio->startListening();
     _state = BLUM_ACTIVE;
     _last_state_transition = millis();
-    if(_event_callback) {
-      _event_callback(SYNC_END, -1);
-    }
+    queueEvent(SYNC_END, 0); // no peer
   }
 
   static int last_state = 0;
@@ -658,7 +747,10 @@ void BlumServoDrive::radioLoop() {
 void BlumServoDrive::radioLoopTask(void * parameters) {
   BlumServoDrive* p = static_cast<BlumServoDrive*>(parameters);
   while(1) {
+    p->lock();
     p->radioLoop();
+    p->unlock();
+    p->dispatchEvents(); // callbacks outside the lock
     vTaskDelay(10 / portTICK_PERIOD_MS);
   }
 }

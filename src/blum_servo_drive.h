@@ -2,6 +2,8 @@
 #define BLUM_DERVO_DRIVE_H
 
 #include <Arduino.h>
+#include <vector>
+#include <utility>
 #include "RF24.h"
 
 #define SEND_INTERVAL 500
@@ -72,7 +74,7 @@ private:
   };
 
   typedef struct Payload {
-    unsigned char data[16];
+    unsigned char data[32]; // max nRF24 payload; getDynamicPayloadSize() can return up to 32
     uint8_t len;
   } Payload;
 
@@ -115,7 +117,6 @@ private:
   uint32_t _next_ack_send;
   uint8_t _sequence;
   //Payload _payload;
-  uint8_t _pipe;
   uint32_t _currentPeerID;
   bool _requested_open;
   uint8_t _devID;
@@ -142,6 +143,16 @@ public:
   void setCallback(void (*callback)(event_t event, int peer_idx));
 private:
   void (*_event_callback)(event_t event, int peer_idx);
+  // _peers, the radio and the state machine are used from the radio task and from the
+  // callers' tasks (loop, web server, MQTT); recursive because public methods call each other
+  SemaphoreHandle_t _mutex;
+  void lock();
+  void unlock();
+  // events are collected while the mutex is held and delivered after it is released,
+  // so a callback can call back into this class or take other locks (e.g. Homie) without deadlock
+  std::vector<std::pair<event_t, uint32_t>> _pending_events;
+  void queueEvent(event_t event, uint32_t peerID);
+  void dispatchEvents();
 };
 
 #endif

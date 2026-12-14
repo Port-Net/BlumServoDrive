@@ -1,6 +1,6 @@
 {
     "name": "BlumServoDrive",
-    "version": "0.3.0",
+    "version": "0.3.1",
     "description": "Library to control Blum Servo Drives",
     "keywords": "blum",
     "homepage": "https://github.com/Port-Net/BlumServoDrive",
