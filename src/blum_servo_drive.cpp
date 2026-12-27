@@ -411,6 +411,12 @@ bool BlumServoDrive::sendMove(uint idx, bool open) {
     unlock();
     return false;
   }
+  if((_state >= BLUM_SYNC) && (_state <= BLUM_SYNC_WAIT_REC_ACK)) {
+    // a move ends a running pairing; the pairing may have left the radio on channel 10
+    Serialprintln(F("move requested, pairing aborted"));
+    setNormalMode();
+    queueEvent(SYNC_END, 0); // no peer
+  }
   _currentPeerID = _peers.at(idx)->getID();
   _requested_open = open;
   _retries = 5;
@@ -435,6 +441,18 @@ bool BlumServoDrive::toggleState(uint idx) {
   }
   unlock();
   return result;
+}
+
+// back to channel 4 with the normal pipes; call with the mutex held
+void BlumServoDrive::setNormalMode() {
+  _radio->stopListening();
+  _radio->flush_tx();
+  _radio->flush_rx();
+  _radio->setChannel(4);
+  _radio->closeReadingPipe(0);
+  _radio->openReadingPipe(1, addressFromID(_id, 1));
+  _radio->openReadingPipe(2, 0x02);
+  _radio->startListening();
 }
 
 bool BlumServoDrive::startSync() {
@@ -573,6 +591,10 @@ void BlumServoDrive::radioLoop() {
               Serialprintln(F(" 82 in payload, adding peer"));
               uint32_t peerID = (uint32_t)ack_payload.data[0]<<16 | (uint32_t)ack_payload.data[1]<<8 | ack_payload.data[2];
               addPeer(peerID);
+              // the sync ack goes to this peer on channel 4, as after a received discover
+              setNormalMode();
+              _currentPeerID = peerID;
+              _retries = 5;
               _state = BLUM_SYNC_SEND_ACK;
               _last_state_transition = ti;
             } else {
@@ -723,14 +745,7 @@ void BlumServoDrive::radioLoop() {
 
   if((_state != BLUM_ACTIVE) && ((millis() - _last_state_transition) > SYNC_WAIT_TIMEOUT)) {
     Serialprintln("Sync timeout");
-    _radio->stopListening();
-    _radio->flush_tx();
-    _radio->flush_rx();
-    _radio->setChannel(4);
-    _radio->closeReadingPipe(0);
-    _radio->openReadingPipe(1, addressFromID(_id, 1));
-    _radio->openReadingPipe(2, 0x02);
-    _radio->startListening();
+    setNormalMode();
     _state = BLUM_ACTIVE;
     _last_state_transition = millis();
     queueEvent(SYNC_END, 0); // no peer

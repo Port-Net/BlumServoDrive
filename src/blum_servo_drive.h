@@ -101,6 +101,7 @@ private:
   bool sendPacket(Payload &sendPayload, Payload &ackPayload, uint64_t address);
   void setAutoAckPayload(PayloadTypes type, uint32_t peerID, uint8_t pipe = 2);
   void handleDiscover(Payload &recPayload);
+  void setNormalMode();
   bool sendSynAck();
   void handleSynAck(Payload &recPayload);
   bool sendMovePos();
