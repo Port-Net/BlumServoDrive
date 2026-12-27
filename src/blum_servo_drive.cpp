@@ -99,7 +99,7 @@ bool BlumServoDrive::begin(uint8_t level) {
   _last_state_transition = millis();
   unlock();
   // event callbacks run in this task (e.g. Homie publishConfig), so leave some stack headroom
-  xTaskCreatePinnedToCore(this->radioLoopTask, "BlumLoop", 6144, (void*)this, 5, &_loophandle, ARDUINO_RUNNING_CORE);
+  xTaskCreateUniversal(this->radioLoopTask, "BlumLoop", 6144, (void*)this, 5, &_loophandle, ARDUINO_RUNNING_CORE);
 
   return true;
 }
